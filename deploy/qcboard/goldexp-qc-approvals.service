@@ -1,0 +1,25 @@
+[Unit]
+Description=Record GoldExp approvals from the work topic
+After=local-fs.target
+ConditionPathExists=/etc/goldexp-qcboard/approvers.json
+ConditionPathExists=/etc/goldexp-qcboard/feishu-cli.yaml
+ConditionPathIsExecutable=/usr/local/bin/feishu-cli
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -P /opt/goldexp-qc/production.py verify-receipts
+Environment=PYTHONPATH=/opt/goldexp-qc
+Environment=PYTHONDONTWRITEBYTECODE=1
+TimeoutStartSec=25s
+StateDirectory=goldexp-qc-receipts
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/goldexp-qc/approvals /var/lib/goldexp-qc/budgets
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077

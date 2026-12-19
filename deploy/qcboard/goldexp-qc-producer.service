@@ -1,0 +1,23 @@
+[Unit]
+Description=Publish GoldExp work progress
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=goldexp
+Group=goldexp
+Environment=PYTHONPATH=/opt/goldexp-qc
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -P /opt/goldexp-qc/production.py sync
+TimeoutStartSec=25s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/goldexp-qc/private /var/lib/goldexp-qc/events
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+UMask=0077

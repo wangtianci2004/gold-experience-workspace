@@ -3,6 +3,10 @@ __pycache__/
 onboard-*/
 
 /agent.conf
+/deploy/qcboard/flow-mode
+/deploy/qcboard/people.json
+/deploy/qcboard/approvers.json
+/deploy/qcboard/feishu-cli.yaml
 .env
 *.env
 !.env.example

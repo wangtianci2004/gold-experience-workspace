@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh GoldExp work progress
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Issue and renew the GoldExp progress board IP certificate
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/goldexp-qcboard/goldexp-qcboard-cert
+UMask=0077

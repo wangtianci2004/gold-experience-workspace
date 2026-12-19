@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+umask 022
+exec /opt/goldexp-qcboard/lego run \
+    --accept-tos \
+    --path /etc/goldexp-qcboard/acme \
+    --server letsencrypt \
+    --profile shortlived \
+    --key-type EC256 \
+    --domains 43.152.242.230 \
+    --http \
+    --http.webroot /var/lib/goldexp-qcboard/acme \
+    --deploy-hook /opt/goldexp-qcboard/reload-nginx

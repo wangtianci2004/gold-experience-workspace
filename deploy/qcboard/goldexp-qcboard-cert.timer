@@ -1,0 +1,10 @@
+[Unit]
+Description=Check short-lived GoldExp board certificate renewal
+
+[Timer]
+OnCalendar=*-*-* 00/3:21:00
+RandomizedDelaySec=12m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

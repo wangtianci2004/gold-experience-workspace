@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GoldExp work topic approvals
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
