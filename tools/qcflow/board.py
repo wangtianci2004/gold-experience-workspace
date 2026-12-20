@@ -330,7 +330,7 @@ def ticket_card(row, branch, note, branch_note, progress):
     show_step = bool(step) and (not advice or row.get("next_actor") in HUMAN_ACTORS)
     next_line = f'<span class="ticket-next">下一步 · {esc(step)}</span>' if show_step else ""
     stage = row["stage"]
-    facts = [row["id"], f"{stage} · {STAGES[stage]}"]
+    facts = [row["id"], stage]
     if branch:
         facts.append(f'第 {branch["branch"].split("/r")[-1]} 轮')
     if row["grade"]:
@@ -414,7 +414,7 @@ def flow_tree(grouped):
     for stage, label in STAGES.items():
         rows = grouped.get(stage, [])
         anchor = f"stage-{stage}"
-        phase = f'<p class="phase-heading">{PHASES[stage]}</p>' if stage in PHASES else ""
+        phase = f'<p class="phase-heading" data-phase-key="{stage}">{PHASES[stage]}</p>' if stage in PHASES else ""
         code = f'<span class="node-code">{stage}</span>'
         marker = ' has-tickets' if rows else ''
         nodes.append(
@@ -434,8 +434,13 @@ def overview(rows, state_filter, invalid):
     counts = collections.Counter(row["state"] for row in rows)
     totals = [("all", "全部工单", len(rows)), ("WAIT_HUMAN", "待复核", counts["WAIT_HUMAN"]),
               ("QC_PASSED", "已质检完成", counts["QC_PASSED"]), ("RELEASABLE", "可外发", counts["RELEASABLE"])]
-    stats = "".join(f'<a href="/?state={key}"{" aria-current=true" if key == state_filter else ""}>'
-                    f'<span>{label}</span><strong>{count}</strong></a>' for key, label, count in totals)
+    stats = "".join(
+        f'<a href="/?state={key}"'
+        f'{" class=\"is-zero\"" if count == 0 else ""}'
+        f'{" aria-current=true" if key == state_filter else ""}>'
+        f'<span>{label}</span><strong>{count}</strong></a>'
+        for key, label, count in totals
+    )
     modes = [("all", "全部"), ("active", "在途"), *STATES.items()]
     options = "".join(f'<option value="{key}"{" selected" if key == state_filter else ""}>{label}</option>'
                       for key, label in modes)
@@ -604,15 +609,17 @@ def detail(row):
                          f'</section>')
     return page(row["title"], f"""
 <a class="back" href="/">← 返回流程树</a>
+<section class="panel detail detail-hero">
 <p class="detail-summary">{esc(row["summary"])}</p>
-<p class="detail-standing">{esc(standing)}</p>
+<p class="detail-standing {esc(row["state"].lower())}">{esc(standing)}</p>
 <div class="facts">{status_badge(row["state"])}<span>{esc(row["id"])}</span>{bench}{people}
 <span>执行 {runtime}</span><span>更新 {esc(timestamp(row["updated_at"]))}</span>{freeze}{grade}{sample}{feishu_fact}</div>
+</section>
 {detail_advice}{invalid}<section class="panel detail"><h2>质检进度</h2>{GUIDE_HINT}{trees(row)}</section>""")
 
 
 def metrics(rows, invalid):
-    rows = "".join(f'<tr><td>{label}</td><td>{sum(row["state"] == key for row in rows)}</td></tr>'
+    rows = "".join(f'<tr><td>{status_badge(key)}</td><td>{sum(row["state"] == key for row in rows)}</td></tr>'
                    for key, label in STATES.items())
     live = heartbeat()
     return page("运行概况", f"""
