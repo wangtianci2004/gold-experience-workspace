@@ -141,18 +141,41 @@ FEISHU_TOKEN_PARAM = re.compile(r"[A-Za-z0-9+/=_-]{8,256}")
 ADVICE_SECRET = re.compile(
     r"(?:-----BEGIN\b|\b(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}|\bgh[opsu]_[A-Za-z0-9]{20,}|"
     r"\bAKID[A-Za-z0-9]{12,}|\bxox[baprs]-[A-Za-z0-9-]{10,}|\bAIza[A-Za-z0-9_-]{20,}|"
-    r"\bya29\.[A-Za-z0-9._-]{20,}|(?:password|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+)",
+    r"\bya29\.[A-Za-z0-9._-]{20,}|\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b|"
+    r"(?:password|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+    r"app[_-]?secret|private[_-]?key)\s*[:=]\s*\S+)",
     re.I,
 )
 ADVICE_AT_TAG = re.compile(r"<at\b[^>]*>([^<]*)</at>", re.I)
 ADVICE_HTML_TAG = re.compile(r"</?(?:font|b|strong|i|em|code|span)\b[^>]*>", re.I)
 ADVICE_BR_TAG = re.compile(r"<br\s*/?>", re.I)
 ADVICE_MD_LINK = re.compile(r"\[([^\]]+)\]\(https?://[^)\s]+\)")
-ADVICE_REPORT_URL = re.compile(r"(?:[，。；、\s]*(?:完整)?(?:质检)?(?:报告|链接)[：:]\s*)?https?://\S+")
+_ADVICE_URL_BODY = r"https?://[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]+"
+ADVICE_PAREN_REPORT_URL = re.compile(
+    rf"[（(]\s*(?:详见|见|参见)?(?:完整)?(?:质检)?(?:报告|链接)?[：:\s]*{_ADVICE_URL_BODY}\s*[）)]"
+)
+ADVICE_REPORT_URL = re.compile(
+    rf"(?:[，。；、\s]*(?:(?:详见|见|参见)?(?:完整)?(?:质检)?(?:报告|链接)[：:]\s*|(?:详见|见)\s+))?{_ADVICE_URL_BODY}"
+)
 ADVICE_FEISHU_ID = re.compile(r"\b(?:ou|oc|om|omt)_[A-Za-z0-9]{8,80}\b")
-ADVICE_LOCAL_PATH = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users|var/lib|etc|root)/[A-Za-z0-9._/-]+")
+ADVICE_LOCAL_PATH = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:home|Users|var/lib|etc|root)/[A-Za-z0-9._/-]+|"
+    r"(?<![A-Za-z0-9_])/opt/goldexp[A-Za-z0-9._/-]*|"
+    r"(?<![A-Za-z0-9_])/data/[A-Za-z0-9._-]+-\d{8}(?:/[A-Za-z0-9._/-]*)?"
+)
+_ADVICE_HOST_TOKEN = (
+    r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\."
+    r"(?!json\b|py\b|md\b|txt\b|yaml\b|yml\b|toml\b|sh\b|csv\b|zip\b|gz\b|log\b)"
+    r"[a-zA-Z]{2,}(?::\d+)?(?:/[A-Za-z0-9._~:/?#@!$&'*+,;=%-]*)?"
+)
+ADVICE_RELAY_LABEL = re.compile(
+    rf"(中转地址|代理地址|网关地址|中转站(?:域名)?|中转域名|内部地址|内网地址|中转服务)"
+    rf"(?:[：:\s（(]*(?:{_ADVICE_HOST_TOKEN})(?:[、,/]\s*(?:{_ADVICE_HOST_TOKEN}))*[）)]?)",
+    re.I,
+)
 ADVICE_INTERNAL_HOST = re.compile(
-    r"(?:(?<=中转地址)|(?<=代理地址)|(?<=网关地址)|(?<=中转站))\s*[a-zA-Z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:/[^\s，。；、）)]*)?|"
+    r"(?:ssh\s+(?:-[A-Za-z0-9]+\s+\S+\s+)*)?\b(?:root|ubuntu|goldexp|admin|ec2-user|centos|debian)@"
+    r"(?:\d{1,3}(?:\.\d{1,3}){3}|[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?::\d+)?|"
     r"\b(?:10|127|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}(?::\d+)?\b",
     re.I,
 )
@@ -270,6 +293,7 @@ def _clean_advice_text(value, limit):
     text = ADVICE_BR_TAG.sub(" ", text)
     text = ADVICE_HTML_TAG.sub("", text)
     text = ADVICE_MD_LINK.sub(r"\1", text)
+    text = ADVICE_PAREN_REPORT_URL.sub("", text)
     text = ADVICE_REPORT_URL.sub("", text)
     text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
     text = re.sub(r"`([^`\n]+)`", r"\1", text)
@@ -277,6 +301,7 @@ def _clean_advice_text(value, limit):
         return None
     text = ADVICE_FEISHU_ID.sub("", text)
     text = ADVICE_LOCAL_PATH.sub("", text)
+    text = ADVICE_RELAY_LABEL.sub(r"\1", text)
     text = ADVICE_INTERNAL_HOST.sub("", text)
     text = ADVICE_EMPTY_PARENS.sub("", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -308,7 +333,7 @@ def public_advice(value):
             cleaned = _clean_advice_text(entry, 220)
             if cleaned and cleaned not in items:
                 items.append(cleaned)
-            if len(items) >= 5:
+            if len(items) >= 10:
                 break
         if items:
             result["items"] = items

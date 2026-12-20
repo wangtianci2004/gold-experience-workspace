@@ -294,6 +294,10 @@ def feishu_link_html(row, label="飞书原消息 ↗", *, css="feishu-link"):
             f'rel="noopener noreferrer">{esc(label)}</a>')
 
 
+def advice_heading_label(row):
+    return "最新质检建议" if row.get("state") in ("RUNNING", "FIXING") else "最终质检建议"
+
+
 def advice_html(row, *, max_items=3, show_more=False, block_class="ticket-advice"):
     advice = row.get("advice")
     if not isinstance(advice, dict):
@@ -301,12 +305,13 @@ def advice_html(row, *, max_items=3, show_more=False, block_class="ticket-advice
     verdict = advice.get("verdict")
     summary = advice.get("summary")
     items = advice.get("items") or []
+    label = advice_heading_label(row)
     parts = []
     if verdict:
-        parts.append(f'<p class="advice-head"><span class="advice-label">最终质检建议</span>'
+        parts.append(f'<p class="advice-head"><span class="advice-label">{label}</span>'
                      f'<strong class="advice-verdict">{esc(verdict)}</strong></p>')
     else:
-        parts.append('<p class="advice-head"><span class="advice-label">最终质检建议</span></p>')
+        parts.append(f'<p class="advice-head"><span class="advice-label">{label}</span></p>')
     if summary:
         parts.append(f'<p class="advice-summary">{esc(summary)}</p>')
     if items:
@@ -335,7 +340,8 @@ def ticket_card(row, branch, note, branch_note, progress):
     meta = " · ".join(map(esc, facts))
     if advice:
         body_block = advice_html(row, max_items=3, show_more=True)
-        outcome = f'<p class="ticket-outcome">{next_line}</p>' if next_line else ""
+        active_note = f'<span>{esc(note)}</span>' if note and row["state"] in ("RUNNING", "FIXING") else ""
+        outcome = f'<p class="ticket-outcome">{active_note}{next_line}</p>' if active_note or next_line else ""
     else:
         body_block = f'<p class="ticket-summary">{esc(row["summary"])}</p>'
         outcome = f'<p class="ticket-outcome"><span>{esc(note)}</span>{next_line}</p>' if note or next_line else ""
@@ -530,18 +536,19 @@ def trees(row):
         else:
             observation = ""
         outcome = ""
-        if selected and row["stop_reason"] and row["state"] != "RUNNING":
+        if selected and (row["stop_reason"] or row.get("advice")) and row["state"] != "RUNNING":
             _, note, _, _ = card_details(row)
             advice = row.get("advice")
             lines = []
             if advice:
-                heading = f'最终质检建议 · {advice["verdict"]}' if advice.get("verdict") else "最终质检建议"
+                label = advice_heading_label(row)
+                heading = f'{label} · {advice["verdict"]}' if advice.get("verdict") else label
                 lines.append(f'<strong>{esc(heading)}</strong>')
                 if advice.get("summary"):
                     lines.append(f'<span class="stop-plain">{esc(advice["summary"])}</span>')
                 if advice.get("items"):
-                    items_html = "".join(f"<li>{esc(item)}</li>" for item in advice["items"][:5])
-                    lines.append(f'<ol class="stop-items">{items_html}</ol>')
+                    lines.append(f'<a class="stop-jump" href="#final-advice">'
+                                 f'查看上方完整建议要点（{len(advice["items"])} 条）↑</a>')
                 if (step := next_step(row)) and (row.get("next_actor") in HUMAN_ACTORS or not advice.get("items")):
                     lines.append(f'<span class="stop-next">下一步 · {esc(step)}</span>')
             else:
@@ -589,10 +596,11 @@ def detail(row):
     feishu_fact = feishu_link_html(row, "打开飞书原消息 ↗", css="feishu-link fact-link")
     detail_advice = ""
     if advice:
-        detail_advice = (f'<section class="panel detail detail-advice-panel" aria-label="最终质检建议">'
-                         f'<div class="detail-advice-head"><h2>最终质检建议</h2>'
-                         f'{feishu_link_html(row, "查看飞书原消息 ↗")}</div>'
-                         f'{advice_html(row, max_items=5, show_more=False, block_class="detail-advice-body")}'
+        advice_title = advice_heading_label(row)
+        detail_advice = (f'<section id="final-advice" class="panel detail detail-advice-panel '
+                         f'{esc(row["state"].lower())}" aria-label="{advice_title}">'
+                         f'<div class="detail-advice-head"><h2>{advice_title}</h2></div>'
+                         f'{advice_html(row, max_items=10, show_more=False, block_class="detail-advice-body")}'
                          f'</section>')
     return page(row["title"], f"""
 <a class="back" href="/">← 返回流程树</a>
