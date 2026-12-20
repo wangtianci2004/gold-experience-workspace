@@ -10,7 +10,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from briefs import public_author, public_brief
+from briefs import public_advice, public_author, public_brief, public_feishu_link
 
 
 ROOT = Path("/var/lib/goldexp-qc")
@@ -228,6 +228,8 @@ def project(raw):
         "task_count": count if type(count) is int and 0 <= count <= 10000 else None,
         "public_author": public_author(raw.get("public_author")),
         "brief": public_brief(raw.get("brief")),
+        "feishu_link": public_feishu_link(raw.get("feishu_link")),
+        "advice": public_advice(raw.get("advice")),
         "legacy": raw.get("legacy") is True,
         "created_at": validated_time(raw.get("created_at")),
         "events": [event for row in raw.get("events", []) if (event := public_event(row))],

@@ -7,18 +7,36 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
-from briefs import infer_brief, public_author, submitted_metadata, title_bench, title_sender
+from briefs import (infer_brief, public_advice, public_author, public_feishu_link,
+                    submitted_metadata, title_bench, title_sender)
 from core import (DIGEST, FLOW_VERSION, NATIVE, ROOT, ZONE, QCError, Store, current, digest, matches, now,
                   production_mode, project, read_json, validated_time, write_json)
-from progress import sync_review
+from progress import review_directory, sync_review
 
 
 DEPLOY = Path("/home/goldexp/gold-experience-deployment")
 DATABASE = DEPLOY / "state/orchestrator.sqlite"
 AUTHORITY = Path("/etc/goldexp-qcboard/approvers.json")
 ROSTER = Path("/etc/goldexp-qcboard/people.json")
+LARK_BOT = Path("/home/goldexp/.local/bin/lark-bot")
 MESSAGE = re.compile(r"om_[a-zA-Z0-9]{16,80}")
+CHAT = re.compile(r"oc_[a-zA-Z0-9]{16,80}")
+THREAD = re.compile(r"omt_[a-zA-Z0-9]{8,80}")
 USER = re.compile(r"ou_[a-zA-Z0-9]{16,80}")
+LINK_RETRY_SECONDS = 120
+QC_VERDICT_TITLE = re.compile(
+    r"非常好|较好|中等|差|不满足要求|合格|不合格|改完再发|可发|不能发|返修|打回|通过|质检结论|终验|USABLE"
+)
+QC_REPLY_SIGNAL = re.compile(
+    r"总体评价|总体结论|结论[：:]|必须改|终验|最终\s*USABLE|复检通过|质检通过|不满足要求|"
+    r"改完再发|改完.{0,12}发|不建议发|不能发|硬伤|P0\s*候选|P1\s*候选"
+)
+CARD_CONCLUSION_HEAD = re.compile(r"^\s*(?:\*\*)?(?:结论|总体评价|总体结论|质检结论)(?:\*\*)?\s*[：:]\s*(.+)", re.S)
+CARD_ISSUES_HEAD = re.compile(r"^\s*(?:\*\*)?(?:必须改|关键问题|硬伤|主要问题|问题清单|整改清单)")
+CARD_NEXT_HEAD = re.compile(r"^\s*(?:\*\*)?(?:下一步|整改建议|处理建议|建议)")
+TABLE_ISSUE_COL = re.compile(r"问题|必须改|硬伤|缺陷|整改")
+TABLE_DETAIL_COL = re.compile(r"一句话|说明|详情|原因|建议|改法")
+BULLET_LINE = re.compile(r"^\s*(?:(\d+)[.、)）]|[-*•])\s*(.*)$")
 FORMATS = {
     "budget": re.compile(r"质检预算\s+(GE-\d{8}-\d{2,5})\s+([0-9a-f]{64})"),
     "release": re.compile(r"质检放行\s+(GE-\d{8}-\d{2,5})\s+([0-9a-f]{64})\s+([0-9a-f]{64})(?:\s+(抽检通过))?"),
@@ -35,6 +53,426 @@ def fetch(db, table, key):
         raise QCError("原工单读取类型不受支持")
     row = db.execute(f"SELECT value FROM {table} WHERE id = ?", (key,)).fetchone()
     return json.loads(row[0]) if row else {}
+
+
+def fetch_thread(db, key):
+    if not isinstance(key, str) or not key:
+        return {}
+    row = db.execute("SELECT value FROM thread WHERE key = ?", (key,)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def thread_applink(chat_id, thread_id):
+    return (f"https://applink.feishu.cn/client/thread/open?"
+            f"open_chat_id={chat_id}&open_thread_id={thread_id}"
+            f"&openchatid={chat_id}&openthreadid={thread_id}&thread_position=-1")
+
+
+def chat_applink(chat_id):
+    return f"https://applink.feishu.cn/client/chat/open?openChatId={chat_id}"
+
+
+def feishu_origin_info(db, ticket):
+    """提取原飞书送检消息的 chat_id / message_id，以及编排库里已有的 thread_id。"""
+    origin = origin_trigger(db, ticket)
+    if origin.get("source") != "feishu":
+        return None
+    meta = origin.get("meta") or {}
+    chat_id = meta.get("chatId")
+    if not matches(CHAT, chat_id):
+        return None
+    message_id = meta.get("messageId") if matches(MESSAGE, meta.get("messageId")) else None
+    thread_id = meta.get("threadId") if matches(THREAD, meta.get("threadId")) else None
+    if not thread_id:
+        for ref in origin.get("threads") or []:
+            if isinstance(ref, dict) and ref.get("source") == "feishu" and isinstance(ref.get("id"), str):
+                candidate = (fetch_thread(db, f"feishu:{ref['id']}").get("meta") or {}).get("threadId")
+                if matches(THREAD, candidate):
+                    thread_id = candidate
+                    break
+    if not thread_id and message_id:
+        for item in ticket.get("inputs") or []:
+            key = item.get("triggerId")
+            if not key or item.get("context") or item.get("kind") != "trigger":
+                continue
+            trig = fetch(db, "trigger", key)
+            tmeta = trig.get("meta") or {}
+            if (trig.get("source") == "feishu" and tmeta.get("chatId") == chat_id
+                    and tmeta.get("rootId") == message_id and matches(THREAD, tmeta.get("threadId"))):
+                thread_id = tmeta["threadId"]
+                break
+    return {"chat_id": chat_id, "message_id": message_id, "thread_id": thread_id}
+
+
+def fetch_message_links(requests, lark_bot=LARK_BOT):
+    """用机器人 lark-bot 批量查询飞书原消息的直达 AppLink；不可用或超时时静默返回空映射。"""
+    if not requests or not lark_bot or not Path(lark_bot).is_file():
+        return {}
+    resolved = {}
+    items = list(requests.items())
+    env = {
+        "HOME": "/home/goldexp",
+        "PATH": "/opt/node24/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1",
+        "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1",
+    }
+    for offset in range(0, len(items), 20):
+        chunk = dict(items[offset:offset + 20])
+        try:
+            result = subprocess.run(
+                [str(lark_bot), "im", "+messages-mget", "--message-ids", ",".join(chunk), "--no-reactions"],
+                capture_output=True, text=True, check=False, timeout=10, env=env,
+            )
+            if result.returncode:
+                continue
+            payload = json.loads(result.stdout)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            continue
+        messages = ((payload.get("data") or payload).get("messages")
+                    if isinstance(payload, dict) else None)
+        if not isinstance(messages, list):
+            continue
+        for item in messages:
+            if not isinstance(item, dict) or item.get("deleted") is True:
+                continue
+            mid = item.get("message_id")
+            if mid not in chunk or item.get("chat_id") != chunk[mid]:
+                continue
+            if link := public_feishu_link(item.get("message_app_link")):
+                resolved[mid] = link
+    return resolved
+
+
+def needs_link_lookup(record, info, observed, now_epoch):
+    if not info or not info.get("message_id") or info.get("thread_id"):
+        return False
+    existing = record.get("feishu_link") or ""
+    if "/client/thread/open?" in existing or "/client/message/link/open?" in existing:
+        return False
+    checked = validated_time(record.get("feishu_link_checked_at"))
+    if checked:
+        checked_epoch = dt.datetime.fromisoformat(checked).timestamp()
+        if observed in ("closed", "stopped") and "position=" in existing:
+            return False
+        if now_epoch - checked_epoch < LINK_RETRY_SECONDS:
+            return False
+    return True
+
+
+def _safe_workspace_file(path, workspace, limit):
+    try:
+        raw = Path(path)
+        if raw.is_symlink():
+            return None
+        base = Path(workspace).resolve(strict=True)
+        target = raw.resolve(strict=True)
+        if not base.is_dir() or not target.is_relative_to(base):
+            return None
+        info = target.lstat()
+        if not target.is_file() or not 0 < info.st_size <= limit:
+            return None
+        return target
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _version_cutoff_epoch(record):
+    for event in reversed(record.get("events") or []):
+        if event.get("type") == "package.scanned" and event.get("new_version") is True:
+            stamp = validated_time(event.get("at"))
+            if stamp:
+                return dt.datetime.fromisoformat(stamp).timestamp() - 30.0
+    return None
+
+
+def _parse_bullets(text, *, drop_heading=True):
+    lines = text.splitlines()
+    if drop_heading and lines:
+        lines = lines[1:]
+    numbered_raw = []
+    items = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        match = BULLET_LINE.match(raw)
+        if match:
+            num, body = match.group(1), match.group(2)
+            if num is not None:
+                numbered_raw.append(body)
+            item = body.strip()
+            if item:
+                items.append(item)
+        else:
+            items.append(raw.strip())
+    # 兼容 dafeiyu-card 旧模板把字符串按单字拆成「1. 出 / 2. 题 / 3. 方…」的异常输出。
+    if len(numbered_raw) >= 4 and all(len(part) <= 1 for part in numbered_raw):
+        reconstructed = "".join(part if part else " " for part in numbered_raw).strip()
+        return [reconstructed] if reconstructed else []
+    return items
+
+
+def _card_markdowns(elements):
+    markdowns, tables = [], []
+    if not isinstance(elements, list):
+        return markdowns, tables
+    for elem in elements:
+        if not isinstance(elem, dict):
+            continue
+        tag = elem.get("tag")
+        if tag == "markdown" and isinstance(elem.get("content"), str):
+            markdowns.append(elem["content"])
+        elif tag == "table":
+            tables.append(elem)
+        elif tag == "column_set":
+            for col in elem.get("columns") or []:
+                if isinstance(col, dict):
+                    sub_md, sub_tbl = _card_markdowns(col.get("elements") or [])
+                    markdowns.extend(sub_md)
+                    tables.extend(sub_tbl)
+    return markdowns, tables
+
+
+def _extract_table_issues(tables):
+    for table in tables:
+        columns = table.get("columns") or []
+        rows = table.get("rows") or []
+        if not isinstance(columns, list) or not isinstance(rows, list) or not rows:
+            continue
+        issue_col = detail_col = None
+        for col in columns:
+            if not isinstance(col, dict):
+                continue
+            name, label = col.get("name"), col.get("display_name") or ""
+            if not isinstance(name, str):
+                continue
+            if issue_col is None and TABLE_ISSUE_COL.search(label):
+                issue_col = name
+            elif detail_col is None and name != issue_col and TABLE_DETAIL_COL.search(label):
+                detail_col = name
+        if not issue_col:
+            continue
+        items = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            issue = str(row.get(issue_col) or "").strip()
+            detail = str(row.get(detail_col) or "").strip() if detail_col else ""
+            if not issue:
+                continue
+            entry = f"{issue}：{detail}" if detail and detail not in issue else issue
+            items.append(entry)
+        if items:
+            return items
+    return []
+
+
+def parse_card_advice(card_data):
+    """从黄金体验已发出的飞书质检结果卡片提取最终结论与整改建议，跳过非质检说明卡片。"""
+    if not isinstance(card_data, dict):
+        return None
+    title = (((card_data.get("header") or {}).get("title") or {}).get("content") or "").strip()
+    elements = (card_data.get("body") or {}).get("elements") or []
+    markdowns, tables = _card_markdowns(elements)
+    conclusion = None
+    issue_items, next_items = [], []
+    for block in markdowns:
+        if conclusion is None and (match := CARD_CONCLUSION_HEAD.match(block)):
+            conclusion = match.group(1).strip()
+        elif not issue_items and CARD_ISSUES_HEAD.match(block):
+            issue_items = _parse_bullets(block, drop_heading=True)
+        elif not next_items and CARD_NEXT_HEAD.match(block):
+            next_items = _parse_bullets(block, drop_heading=True)
+    if not conclusion and not QC_VERDICT_TITLE.search(title):
+        return None
+    table_items = _extract_table_issues(tables)
+    if len(next_items) >= 2:
+        items = next_items[:5]
+    elif len(issue_items) >= 2:
+        items = issue_items[:5]
+    elif len(table_items) >= 2:
+        if next_items:
+            items = table_items[:4] + [next_items[0]]
+        elif len(table_items) > 5:
+            items = table_items[:4] + [f"其余 {len(table_items) - 4} 项详见飞书完整报告"]
+        else:
+            items = table_items[:5]
+    else:
+        items = next_items or issue_items or table_items
+    return public_advice({"verdict": title, "summary": conclusion, "items": items})
+
+
+def parse_reply_advice(text):
+    """从无卡片工单的已交付文字回复提取最新质检结论与建议。"""
+    if not isinstance(text, str):
+        return None
+    cleaned = re.sub(r"^\s*已交付\s*", "", text).strip()
+    cleaned = re.sub(r"\n+\s*监控继续[^\n]*$", "", cleaned).strip()
+    if not cleaned or not QC_REPLY_SIGNAL.search(cleaned):
+        return None
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", cleaned) if part.strip()]
+    if not paragraphs:
+        return None
+    verdict = None
+    summary = None
+    items = []
+    prose = []
+    for para in paragraphs:
+        lines = [line.strip() for line in para.splitlines() if line.strip()]
+        if not lines:
+            continue
+        first = lines[0]
+        if re.match(r"^(?:完整)?(?:质检)?报告[：:]\s*https?://", first):
+            continue
+        if len(lines) > 1 and any(BULLET_LINE.match(line) for line in lines[1:]):
+            if BULLET_LINE.match(first):
+                items.extend(_parse_bullets(para, drop_heading=False))
+            else:
+                if CARD_ISSUES_HEAD.match(first) or CARD_NEXT_HEAD.match(first) or first.endswith(("：", ":")):
+                    if not verdict and len(first) <= 100 and not CARD_ISSUES_HEAD.match(first) and not CARD_NEXT_HEAD.match(first):
+                        prose.append(first.rstrip("：:"))
+                    items.extend(_parse_bullets(para, drop_heading=True))
+                else:
+                    prose.append(first)
+                    items.extend(_parse_bullets(para, drop_heading=True))
+            continue
+        if len(lines) == 1 and BULLET_LINE.match(first):
+            items.extend(_parse_bullets(para, drop_heading=False))
+            continue
+        if re.match(r"^下一步[：:]", first):
+            items.append(re.sub(r"^下一步[：:]\s*", "", para).strip())
+            continue
+        if re.match(r"^(?:我实际跑过的|没做的)[：:]", first):
+            continue
+        prose.append(para)
+    if prose:
+        lead = prose[0]
+        head_match = re.match(r"^(?:总体评价|总体结论|结论)[：:]\s*(.+)", lead, re.S)
+        if head_match:
+            rest = head_match.group(1).strip()
+            parts = re.split(r"(?<=[。！？])\s*", rest, maxsplit=1)
+            verdict = parts[0].strip()
+            if len(parts) > 1 and parts[1].strip():
+                summary = parts[1].strip()
+        else:
+            lead_clean = lead.rstrip("：:")
+            if len(lead_clean) <= 100 and len(prose) > 1:
+                verdict = lead_clean
+                summary = prose[-1]
+            elif len(lead_clean) <= 100 and items:
+                verdict = lead_clean
+            else:
+                parts = re.split(r"(?<=[。！？])\s*", lead_clean, maxsplit=1)
+                verdict = parts[0].strip()
+                if len(parts) > 1 and parts[1].strip():
+                    summary = parts[1].strip()
+        if not summary and len(prose) > 1:
+            summary = prose[-1]
+    return public_advice({"verdict": verdict, "summary": summary, "items": items[:5]})
+
+
+def parse_g8_advice(text):
+    """兜底：尚未发卡片或回复、但已落盘 G8.md 时提取结论与必须改项。"""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    verdict = None
+    summary = None
+    items = []
+    section = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("##"):
+            section = line.lstrip("#").strip()
+            continue
+        if not verdict and (m := re.match(r"^(?:[-*]\s*)?(?:总体评价|总体结论|结论)[：:]\s*(.+)", line)):
+            verdict = m.group(1).strip()
+            continue
+        if section and "结论" in section:
+            if not verdict:
+                verdict = line.lstrip("-* ").strip()
+            elif not summary:
+                summary = line.lstrip("-* ").strip()
+        elif section and re.search(r"必须改|问题|建议", section):
+            if BULLET_LINE.match(line):
+                items.extend(_parse_bullets(line, drop_heading=False))
+    return public_advice({"verdict": verdict, "summary": summary, "items": items[:5]})
+
+
+def extract_qc_advice(db, native_id, ticket, record, workspace, observed):
+    """按优先级提取最终质检建议：已发结果卡片 → outbox 完整回复 → say 日志回复 → 终检 G8.md。"""
+    cutoff = _version_cutoff_epoch(record)
+    delivered_texts = []
+    if workspace:
+        say_file = _safe_workspace_file(Path(workspace) / ".dafeiyu-say.jsonl", workspace, 4 * 1024 * 1024)
+        if say_file:
+            cards = []
+            try:
+                lines = say_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            for line in lines:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                at = entry.get("at")
+                if cutoff is not None and isinstance(at, (int, float)) and at < cutoff:
+                    continue
+                kind = entry.get("kind")
+                if kind in ("card", "card-update") and isinstance(entry.get("file"), str):
+                    cards.append(entry["file"])
+                elif isinstance(entry.get("text"), str) and entry["text"].lstrip().startswith("已交付"):
+                    delivered_texts.append(entry["text"])
+            for card_ref in reversed(cards):
+                card_path = _safe_workspace_file(card_ref, workspace, 256 * 1024)
+                if not card_path:
+                    continue
+                try:
+                    card_data = json.loads(card_path.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, ValueError):
+                    continue
+                if advice := parse_card_advice(card_data):
+                    return advice
+    # outbox 里已发出的 reply 保存完整原文（.dafeiyu-say.jsonl 的 text 会被截断到 200 字），优先于 say 文本。
+    allow_outbox = True
+    if cutoff is not None:
+        ended_at = validated_time((ticket.get("ended") or {}).get("at"))
+        assigns = ticket.get("assignments") or []
+        last_rep_at = validated_time(((assigns[-1].get("report") or {}).get("at")) if assigns else None)
+        latest_at = ended_at or last_rep_at
+        allow_outbox = bool(latest_at and dt.datetime.fromisoformat(latest_at).timestamp() >= cutoff)
+    if allow_outbox:
+        rows = db.execute(
+            "SELECT value FROM outbox WHERE json_extract(value, '$.ticketId') = ? ORDER BY rowid DESC",
+            (native_id,),
+        ).fetchall()
+        for (raw,) in rows:
+            try:
+                item = json.loads(raw)
+            except ValueError:
+                continue
+            if item.get("kind") != "reply" or item.get("status") != "sent":
+                continue
+            if advice := parse_reply_advice(item.get("text")):
+                return advice
+    for text in reversed(delivered_texts):
+        if advice := parse_reply_advice(text):
+            return advice
+    if workspace and (observed in ("closed", "stopped") or current(project(record))["state"] != "RUNNING"):
+        folder = review_directory(record)
+        if folder:
+            g8_file = _safe_workspace_file(folder / "G8.md", workspace, 256 * 1024)
+            if g8_file:
+                try:
+                    if advice := parse_g8_advice(g8_file.read_text(encoding="utf-8", errors="replace")):
+                        return advice
+                except OSError:
+                    pass
+    return None
 
 
 def native_ticket(key):
@@ -126,7 +564,7 @@ def public_facts(db, ticket, roster, names, record):
             "title_bench": title_bench(" ".join(filter(None, (ticket.get("title"), package))))}
 
 
-def sync(store, db_path=DATABASE, *, advisory=None):
+def sync(store, db_path=DATABASE, *, advisory=None, fetch_links=fetch_message_links):
     if advisory is None:
         advisory = production_mode() == "advisory"
     checkpoint = store.private / "producer-start.json"
@@ -139,6 +577,9 @@ def sync(store, db_path=DATABASE, *, advisory=None):
         # 人工维护的花名册是唯一的 open_id → 真名来源；标题解析出的名字另要佐证。
         roster = people_roster()
         names = known_senders(db, rows)
+        targets = []
+        pending_mget = {}
+        now_epoch = dt.datetime.now(dt.timezone.utc).timestamp()
         for native, raw in rows:
             if not matches(NATIVE, native):
                 continue
@@ -149,10 +590,23 @@ def sync(store, db_path=DATABASE, *, advisory=None):
                 legacy = not created or created < activation
                 if auto_qc(ticket) or first and QC_TITLE.search(ticket.get("title") or ""):
                     alias = store.intake(native, created_at=created, legacy=legacy, confirmed=auto_qc(ticket))["id"]
+                    known[digest(native)] = alias
             if not alias:
                 continue
             observed = observed_runtime(ticket)
+            snapshot = store.load(alias)
+            info = None if snapshot["legacy"] else feishu_origin_info(db, ticket)
+            if info and len(pending_mget) < 20 and needs_link_lookup(snapshot, info, observed, now_epoch):
+                pending_mget[info["message_id"]] = info["chat_id"]
+            targets.append((native, ticket, alias, observed, info))
+        resolved_links = fetch_links(pending_mget) if pending_mget else {}
+        checked_stamp = now() if pending_mget else None
+        for native, ticket, alias, observed, info in targets:
             brief = infer_brief(ticket.get("title"))
+            workspace = (ticket.get("execution") or {}).get("directory")
+            snapshot = store.load(alias)
+            advice = (None if snapshot["legacy"]
+                      else extract_qc_advice(db, native, ticket, snapshot, workspace, observed))
             with store.lock():
                 record = store.load(alias)
                 changed = store.state(record)["runtime"] != observed
@@ -167,14 +621,33 @@ def sync(store, db_path=DATABASE, *, advisory=None):
                             else:
                                 record[field] = metadata[field]
                             changed = True
-                    workspace = (ticket.get("execution") or {}).get("directory")
                     if advisory and observed != "stopped":
                         changed = sync_review(store, record, workspace) or changed
                 if changed and observed in ("closed", "stopped") and store.state(record)["runtime"] != observed:
                     store.append(record, "runtime.recorded", runtime=observed)
                 facts = public_facts(db, ticket, roster, names, record)
+                if not record["legacy"]:
+                    link = None
+                    if info:
+                        if info["thread_id"]:
+                            link = thread_applink(info["chat_id"], info["thread_id"])
+                        elif info["message_id"] and info["message_id"] in resolved_links:
+                            link = resolved_links[info["message_id"]]
+                        else:
+                            existing = public_feishu_link(record.get("feishu_link"))
+                            if existing and info["chat_id"] in existing:
+                                link = existing
+                            else:
+                                link = chat_applink(info["chat_id"])
+                    facts["feishu_link"] = link
+                    facts["advice"] = advice
+                checked_updated = False
+                if (checked_stamp and info and info.get("message_id") in pending_mget
+                        and record.get("feishu_link_checked_at") != checked_stamp):
+                    record["feishu_link_checked_at"] = checked_stamp
+                    checked_updated = True
                 restated = any(record.get(field) != value for field, value in facts.items())
-                if changed or restated or record.get("brief", {}) != brief:
+                if changed or restated or checked_updated or record.get("brief", {}) != brief:
                     for field, value in facts.items():
                         if value is None:
                             record.pop(field, None)

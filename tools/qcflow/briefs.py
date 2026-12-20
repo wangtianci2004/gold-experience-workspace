@@ -1,4 +1,5 @@
 import re
+from urllib.parse import parse_qsl, urlsplit
 
 
 HISTORICAL = {
@@ -131,6 +132,31 @@ METADATA_WITHDRAW = re.compile(r"^(?:撤回|取消)(?:刚才的)?(?:公开出题
 HTML_QUOTE = re.compile(r"</?blockquote\b[^>]*>", re.I)
 ROUND = re.compile(r"第\s*([1-9]\d?)\s*轮")
 MATCH_FLAGS = re.IGNORECASE | re.ASCII
+FEISHU_LINK_HOSTS = frozenset({"applink.feishu.cn", "applink.larksuite.com"})
+FEISHU_LINK_PATHS = frozenset({"/client/thread/open", "/client/chat/open", "/client/message/link/open"})
+FEISHU_CHAT_PARAM = re.compile(r"oc_[A-Za-z0-9]{16,80}")
+FEISHU_THREAD_PARAM = re.compile(r"omt_[A-Za-z0-9]{8,80}")
+FEISHU_POS_PARAM = re.compile(r"-?\d{1,10}")
+FEISHU_TOKEN_PARAM = re.compile(r"[A-Za-z0-9+/=_-]{8,256}")
+ADVICE_SECRET = re.compile(
+    r"(?:-----BEGIN\b|\b(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}|\bgh[opsu]_[A-Za-z0-9]{20,}|"
+    r"\bAKID[A-Za-z0-9]{12,}|\bxox[baprs]-[A-Za-z0-9-]{10,}|\bAIza[A-Za-z0-9_-]{20,}|"
+    r"\bya29\.[A-Za-z0-9._-]{20,}|(?:password|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+)",
+    re.I,
+)
+ADVICE_AT_TAG = re.compile(r"<at\b[^>]*>([^<]*)</at>", re.I)
+ADVICE_HTML_TAG = re.compile(r"</?(?:font|b|strong|i|em|code|span)\b[^>]*>", re.I)
+ADVICE_BR_TAG = re.compile(r"<br\s*/?>", re.I)
+ADVICE_MD_LINK = re.compile(r"\[([^\]]+)\]\(https?://[^)\s]+\)")
+ADVICE_REPORT_URL = re.compile(r"(?:[，。；、\s]*(?:完整)?(?:质检)?(?:报告|链接)[：:]\s*)?https?://\S+")
+ADVICE_FEISHU_ID = re.compile(r"\b(?:ou|oc|om|omt)_[A-Za-z0-9]{8,80}\b")
+ADVICE_LOCAL_PATH = re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users|var/lib|etc|root)/[A-Za-z0-9._/-]+")
+ADVICE_INTERNAL_HOST = re.compile(
+    r"(?:(?<=中转地址)|(?<=代理地址)|(?<=网关地址)|(?<=中转站))\s*[a-zA-Z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:/[^\s，。；、）)]*)?|"
+    r"\b(?:10|127|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}(?::\d+)?\b",
+    re.I,
+)
+ADVICE_EMPTY_PARENS = re.compile(r"[（(]\s*[，、；：\s]*[）)]")
 
 
 def public_author(value):
@@ -193,6 +219,100 @@ def submitted_metadata(text):
     if benches:
         result["public_bench"] = (benches.pop() or "UNKNOWN") if len(benches) == 1 else "UNKNOWN"
     return result
+
+
+def public_feishu_link(value):
+    """只放行合法的飞书/Lark AppLink，拒绝非 HTTPS、未知域名或夹带任意参数的链接。"""
+    if not isinstance(value, str) or not value or len(value) > 512:
+        return None
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in value):
+        return None
+    parsed = urlsplit(value)
+    if (parsed.scheme != "https" or parsed.netloc not in FEISHU_LINK_HOSTS
+            or parsed.path not in FEISHU_LINK_PATHS or parsed.fragment
+            or parsed.username or parsed.password or not parsed.query):
+        return None
+    params = parse_qsl(parsed.query, keep_blank_values=True)
+    if not params:
+        return None
+    has_chat = has_thread = has_token = False
+    for key, val in params:
+        if key in ("open_chat_id", "openChatId", "openchatid"):
+            if not FEISHU_CHAT_PARAM.fullmatch(val):
+                return None
+            has_chat = True
+        elif key in ("open_thread_id", "openthreadid"):
+            if not FEISHU_THREAD_PARAM.fullmatch(val):
+                return None
+            has_thread = True
+        elif key in ("thread_position", "position"):
+            if not FEISHU_POS_PARAM.fullmatch(val):
+                return None
+        elif key == "token":
+            if not FEISHU_TOKEN_PARAM.fullmatch(val):
+                return None
+            has_token = True
+        else:
+            return None
+    if parsed.path == "/client/thread/open" and not (has_chat and has_thread):
+        return None
+    if parsed.path == "/client/chat/open" and not has_chat:
+        return None
+    if parsed.path == "/client/message/link/open" and not has_token:
+        return None
+    return value
+
+
+def _clean_advice_text(value, limit):
+    if not isinstance(value, str):
+        return None
+    text = ADVICE_AT_TAG.sub(r"\1", value)
+    text = ADVICE_BR_TAG.sub(" ", text)
+    text = ADVICE_HTML_TAG.sub("", text)
+    text = ADVICE_MD_LINK.sub(r"\1", text)
+    text = ADVICE_REPORT_URL.sub("", text)
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
+    text = re.sub(r"`([^`\n]+)`", r"\1", text)
+    if ADVICE_SECRET.search(text):
+        return None
+    text = ADVICE_FEISHU_ID.sub("", text)
+    text = ADVICE_LOCAL_PATH.sub("", text)
+    text = ADVICE_INTERNAL_HOST.sub("", text)
+    text = ADVICE_EMPTY_PARENS.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"[ \t]+([，。；：、！？）)])", r"\1", text)
+    text = re.sub(r"([（(])[ \t]+", r"\1", text)
+    text = re.sub(r"([，、；：])\1+", r"\1", text)
+    text = re.sub(r"(?:[，。；、]\s*)?(?:完整)?(?:质检)?(?:报告|链接)[：:]\s*$", "", text).strip()
+    text = text.strip(" \t\r\n·")
+    if not text:
+        return None
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip("，、；： ") + "…"
+    return text
+
+
+def public_advice(value):
+    """最终质检建议的白名单投影：去掉富文本标记、私密链接、内部路径与凭据，保持幂等。"""
+    if not isinstance(value, dict):
+        return None
+    result = {}
+    if verdict := _clean_advice_text(value.get("verdict"), 140):
+        result["verdict"] = verdict
+    if summary := _clean_advice_text(value.get("summary"), 360):
+        result["summary"] = summary
+    raw_items = value.get("items")
+    if isinstance(raw_items, list):
+        items = []
+        for entry in raw_items:
+            cleaned = _clean_advice_text(entry, 220)
+            if cleaned and cleaned not in items:
+                items.append(cleaned)
+            if len(items) >= 5:
+                break
+        if items:
+            result["items"] = items
+    return result or None
 
 
 def public_brief(value):

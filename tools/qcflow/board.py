@@ -23,6 +23,7 @@ OUTCOMES = FINAL | {"QC_PASSED"}
 # 否则「冻结版本已失效」「已停止」的单子会被画成蓝色的「正在进行」。
 HALTED = {"NEEDS_FIX", "WAIT_HUMAN", "DIFFICULTY_FAIL", "REJECTED", "STOPPED", "INVALIDATED"}
 OWNER = "王天赐"
+HUMAN_ACTORS = frozenset({"出题方", "交办人", "负责人", "终审人"})
 ACTOR_NAMES = {
     "出题方": "出题人",
     "交办人": "交办人",
@@ -285,9 +286,44 @@ def card_details(row):
     return branch if open_branch else None, note, branch_note, progress
 
 
+def feishu_link_html(row, label="飞书原消息 ↗", *, css="feishu-link"):
+    url = row.get("feishu_link")
+    if not url:
+        return ""
+    return (f'<a class="{css}" href="{esc(url)}" target="_blank" '
+            f'rel="noopener noreferrer">{esc(label)}</a>')
+
+
+def advice_html(row, *, max_items=3, show_more=False, block_class="ticket-advice"):
+    advice = row.get("advice")
+    if not isinstance(advice, dict):
+        return ""
+    verdict = advice.get("verdict")
+    summary = advice.get("summary")
+    items = advice.get("items") or []
+    parts = []
+    if verdict:
+        parts.append(f'<p class="advice-head"><span class="advice-label">最终质检建议</span>'
+                     f'<strong class="advice-verdict">{esc(verdict)}</strong></p>')
+    else:
+        parts.append('<p class="advice-head"><span class="advice-label">最终质检建议</span></p>')
+    if summary:
+        parts.append(f'<p class="advice-summary">{esc(summary)}</p>')
+    if items:
+        shown = items[:max_items]
+        bullets = "".join(f"<li>{esc(item)}</li>" for item in shown)
+        parts.append(f'<ol class="advice-items">{bullets}</ol>')
+        if show_more and len(items) > max_items:
+            parts.append(f'<p class="advice-more"><a href="/t/{esc(row["id"])}">'
+                         f'共 {len(items)} 条建议，查看详情 →</a></p>')
+    return f'<div class="{block_class}">{"".join(parts)}</div>'
+
+
 def ticket_card(row, branch, note, branch_note, progress):
+    advice = row.get("advice")
     step = next_step(row)
-    next_line = f'<span class="ticket-next">下一步 · {esc(step)}</span>' if step else ""
+    show_step = bool(step) and (not advice or row.get("next_actor") in HUMAN_ACTORS)
+    next_line = f'<span class="ticket-next">下一步 · {esc(step)}</span>' if show_step else ""
     stage = row["stage"]
     facts = [row["id"], f"{stage} · {STAGES[stage]}"]
     if branch:
@@ -297,18 +333,24 @@ def ticket_card(row, branch, note, branch_note, progress):
     if row["runtime"] in ("closed", "stopped"):
         facts.append(RUNTIMES[row["runtime"]])
     meta = " · ".join(map(esc, facts))
-    outcome = f'<p class="ticket-outcome"><span>{esc(note)}</span>{next_line}</p>' if note or next_line else ""
+    if advice:
+        body_block = advice_html(row, max_items=3, show_more=True)
+        outcome = f'<p class="ticket-outcome">{next_line}</p>' if next_line else ""
+    else:
+        body_block = f'<p class="ticket-summary">{esc(row["summary"])}</p>'
+        outcome = f'<p class="ticket-outcome"><span>{esc(note)}</span>{next_line}</p>' if note or next_line else ""
     annotations = "".join(f'<span>{esc(value)}</span>' for value in (progress, branch_note) if value)
     annotations = f'<p class="ticket-annotations">{annotations}</p>' if annotations else ""
+    feishu = feishu_link_html(row, "飞书原消息 ↗")
     updated = row["updated_at"]
     stamp = f'<time datetime="{esc(updated)}">{esc(timestamp(updated))}</time>' if updated else ""
+    right = f'<span class="ticket-meta-actions">{feishu}{stamp}</span>' if feishu or stamp else ""
     state = row["state"]
     return f"""<li class="ticket-leaf">
 <article class="ticket-card {esc(state.lower())}">
 <div class="ticket-head"><h4><a href="/t/{esc(row['id'])}">{esc(row["title"])}</a></h4>{status_badge(state)}</div>
-<p class="ticket-summary">{esc(row["summary"])}</p>
-{outcome}{annotations}
-<div class="ticket-meta"><span>{meta}</span>{stamp}</div>
+{body_block}{outcome}{annotations}
+<div class="ticket-meta"><span>{meta}</span>{right}</div>
 </article></li>"""
 
 
@@ -490,19 +532,32 @@ def trees(row):
         outcome = ""
         if selected and row["stop_reason"] and row["state"] != "RUNNING":
             _, note, _, _ = card_details(row)
-            plain = PLAIN_REASON.get(row["reason"])
-            lines = [f'<strong>{esc(note)}</strong>']
-            if plain:
-                lines.append(f'<span class="stop-plain">{esc(plain)}</span>')
-            if step := next_step(row):
-                lines.append(f'<span class="stop-next">下一步 · {esc(step)}</span>')
+            advice = row.get("advice")
+            lines = []
+            if advice:
+                heading = f'最终质检建议 · {advice["verdict"]}' if advice.get("verdict") else "最终质检建议"
+                lines.append(f'<strong>{esc(heading)}</strong>')
+                if advice.get("summary"):
+                    lines.append(f'<span class="stop-plain">{esc(advice["summary"])}</span>')
+                if advice.get("items"):
+                    items_html = "".join(f"<li>{esc(item)}</li>" for item in advice["items"][:5])
+                    lines.append(f'<ol class="stop-items">{items_html}</ol>')
+                if (step := next_step(row)) and (row.get("next_actor") in HUMAN_ACTORS or not advice.get("items")):
+                    lines.append(f'<span class="stop-next">下一步 · {esc(step)}</span>')
+            else:
+                plain = PLAIN_REASON.get(row["reason"])
+                lines.append(f'<strong>{esc(note)}</strong>')
+                if plain:
+                    lines.append(f'<span class="stop-plain">{esc(plain)}</span>')
+                if step := next_step(row):
+                    lines.append(f'<span class="stop-next">下一步 · {esc(step)}</span>')
             if halted:
                 # 停在最后一关时，后面根本没有关卡，再说「后面的关卡一个都还没做」就是句空话。
                 tail = ('后面的关卡虽然有做完过的，但那是退回之前的结论，要重做。' if rolled_back else
                         '后面的关卡一个都还没做。' if order.index(stage) < len(order) - 1 else
                         '这已经是最后一关。')
                 lines.append(f'<span class="stop-plain">流程就停在这一关，{tail}</span>')
-            outcome = f'<p class="stop">{"".join(lines)}</p>'
+            outcome = f'<div class="stop">{"".join(lines)}</div>'
         leaves = '<ul class="leaves">' + "".join(children) + "</ul>" if children else ""
         cards.append(f'<li class="gate {kind}" data-stage="{esc(stage)}">'
                      f'{gate_heading(stage, label, status=phase, detailed=True)}'
@@ -525,16 +580,27 @@ def detail(row):
         f'<span>送检 {esc(row["submitter"])}</span>' if row.get("submitter") else "",
     )))
     stage = row["stage"]
+    advice = row.get("advice")
     standing = f'现在：{"停在" if row["state"] in HALTED else "走到"} {stage} · {STAGES[stage]}（{STATES[row["state"]]}）'
-    if step := next_step(row):
+    if advice and advice.get("verdict"):
+        standing += f' · {advice["verdict"]}'
+    if (step := next_step(row)) and (not advice or row.get("next_actor") in HUMAN_ACTORS):
         standing += f'，下一步 {step}'
+    feishu_fact = feishu_link_html(row, "打开飞书原消息 ↗", css="feishu-link fact-link")
+    detail_advice = ""
+    if advice:
+        detail_advice = (f'<section class="panel detail detail-advice-panel" aria-label="最终质检建议">'
+                         f'<div class="detail-advice-head"><h2>最终质检建议</h2>'
+                         f'{feishu_link_html(row, "查看飞书原消息 ↗")}</div>'
+                         f'{advice_html(row, max_items=5, show_more=False, block_class="detail-advice-body")}'
+                         f'</section>')
     return page(row["title"], f"""
 <a class="back" href="/">← 返回流程树</a>
 <p class="detail-summary">{esc(row["summary"])}</p>
 <p class="detail-standing">{esc(standing)}</p>
 <div class="facts">{status_badge(row["state"])}<span>{esc(row["id"])}</span>{bench}{people}
-<span>执行 {runtime}</span><span>更新 {esc(timestamp(row["updated_at"]))}</span>{freeze}{grade}{sample}</div>
-{invalid}<section class="panel detail"><h2>质检进度</h2>{GUIDE_HINT}{trees(row)}</section>""")
+<span>执行 {runtime}</span><span>更新 {esc(timestamp(row["updated_at"]))}</span>{freeze}{grade}{sample}{feishu_fact}</div>
+{detail_advice}{invalid}<section class="panel detail"><h2>质检进度</h2>{GUIDE_HINT}{trees(row)}</section>""")
 
 
 def metrics(rows, invalid):
