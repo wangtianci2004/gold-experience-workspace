@@ -1,0 +1,26 @@
+[Unit]
+Description=Sync GoldExp QC tickets to the Feishu ledger
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/goldexp-qc/private/ledger.json
+
+[Service]
+Type=oneshot
+User=goldexp
+Group=goldexp
+Environment=PYTHONPATH=/opt/goldexp-qc
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -P /opt/goldexp-qc/ledger.py sync
+TimeoutStartSec=150s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+# events: project-overrides.json; the two lark-cli paths hold its token cache and DPoP keys.
+ReadWritePaths=/var/lib/goldexp-qc/events /home/goldexp/.lark-cli-gold-experience-bot /home/goldexp/.local/share/lark-cli
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0077

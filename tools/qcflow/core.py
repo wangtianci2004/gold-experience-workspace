@@ -76,7 +76,8 @@ REASONS = {
     "cancelled": ("工单已停止", "—"),
 }
 BENCHES = ("UNKNOWN", "TB", "TB21", "TB4", "TBS", "ALE", "HLE", "GDPVAL", "SWE", "AGENTBENCH", "OSWORLD", "CAD", "CFD",
-           "CUA", "PROGRAMBENCH", "FRONTIERSWE", "CRITPT", "EDGE", "OTHER")
+           "CUA", "PROGRAMBENCH", "FRONTIERSWE", "CRITPT", "EDGE", "FRONTIERCS", "FRONTIERCODE", "FRONTIERMATH",
+           "OTHER")
 CHECKS = {
     "G0.ruler": "验收标准和基准来源",
     "G0.revision": "上一版问题与验收范围",
@@ -216,14 +217,18 @@ def project(raw):
     guessed = raw.get("title_bench")
     guessed = guessed if isinstance(guessed, str) and guessed in BENCHES else "UNKNOWN"
     count = raw.get("task_count")
+    # 声明成 OTHER 只说明「不在清单里」，名称里认得出具体 Bench 时用认出来的那个，
+    # 并按「按名称推断」显示，不冒充已声明。
+    specific = declared not in ("UNKNOWN", "OTHER")
+    use_declared = specific or guessed in ("UNKNOWN", "OTHER")
     return {
         "id": ticket,
         # project() 会被套用两次（私有记录 → 投影 → 看板），所以来源要原样留在投影里，
         # 否则第二次投影会把「按名称推断」的基准读成「已声明」。
         "public_bench": declared,
         "title_bench": guessed,
-        "bench": declared if declared != "UNKNOWN" else guessed,
-        "bench_declared": declared != "UNKNOWN",
+        "bench": (declared if declared != "UNKNOWN" else guessed) if use_declared else guessed,
+        "bench_declared": declared != "UNKNOWN" and use_declared,
         "submitter": public_author(raw.get("submitter")),
         "task_count": count if type(count) is int and 0 <= count <= 10000 else None,
         "public_author": public_author(raw.get("public_author")),

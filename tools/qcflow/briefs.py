@@ -45,6 +45,7 @@ HISTORICAL = {
     ),
 }
 TOPICS = {
+    "drug": ("药物发现", r"drug[-_ ]?discovery|药物发现|药物研发"),
     "biology": ("生物方向", r"结构生物|生物方向|生物小样|冷冻电镜|cryo[- ]?em"),
     "wetlab": ("湿实验", r"湿实验|wet[- ]?lab|生物实验"),
     "materials": ("材料科学", r"材料(?:学|科学|方向|领域)|晶体"),
@@ -60,6 +61,8 @@ TOPICS = {
     "spreadsheet": ("表格数据", r"电子表格|工作簿|excel|数据表格"),
     "document": ("文档", r"验收文档|质检文档|文档(?:类|小样|质检)|\bpdf\b"),
     "data": ("数据材料", r"数据(?:样本|材料|交付|小样|质检)"),
+    "modeling": ("建模", r"建模"),
+    "cot": ("CoT 推理", r"(?<![a-z])cot(?![a-z])|chain[- ]of[- ]thought|思维链"),
 }
 FOCUS = {
     "statement": ("题面和任务要求", r"题面|任务要求|任务说明|instruction"),
@@ -83,6 +86,7 @@ BENCH_NAMES = {
     "CAD": "CAD", "CFD": "CFD", "CUA": "CUA", "PROGRAMBENCH": "ProgramBench",
     "FRONTIERSWE": "FrontierSWE", "CRITPT": "CritPt", "EDGE": "Edge",
     "HLE": "HLE", "GDPVAL": "GDPval", "SWE": "SWE-bench", "AGENTBENCH": "AgentBench",
+    "FRONTIERCS": "FrontierCS", "FRONTIERCODE": "FrontierCode", "FRONTIERMATH": "FrontierMath",
 }
 BENCH_ALIASES = {
     "tbscience": "TBS", "terminalbench21": "TB21", "tb2": "TB21",
@@ -94,9 +98,12 @@ TITLE_BENCH = (
     ("TB4", r"\btb[-_ ]?4\b|terminal[-_ ]?bench\s*4"),
     ("TB", r"terminal[-_ ]?bench"),
     ("FRONTIERSWE", r"frontier[-_ ]?swe"),
+    ("FRONTIERCS", r"frontier[-_ ]?cs"),
+    ("FRONTIERCODE", r"frontier[-_ ]?code"),
     ("SWE", r"swe[-_ ]?bench|swe[-_ ]?harbor|\bswe\b"),
     ("ALE", r"\bale\b|agents?.?\s*last\s*exam"),
     ("HLE", r"\bhle\b|humanity.?s?\s*last\s*exam"),
+    ("FRONTIERMATH", r"frontier[-_ ]?math"),
     ("GDPVAL", r"\bgdp[-_ ]?val\b"),
     ("AGENTBENCH", r"agent[-_ ]?bench"),
     ("OSWORLD", r"\bosworld\b"),
