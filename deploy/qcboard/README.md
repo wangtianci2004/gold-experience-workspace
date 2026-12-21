@@ -12,6 +12,7 @@
 | `goldexp-qc-producer.timer` | `goldexp` | 每 15 秒跑一次 `production.py sync`，把编排库里的工单同步成质检记录 |
 | `goldexp-qcboard-cert.timer` | root | 每 3 小时查一次短期证书要不要续，续完 reload nginx |
 | `goldexp-qc-approvals.timer` | root（单元里没写 `User=`） | 每 15 秒跑一次 `production.py verify-receipts`，核对飞书里的预算和放行回执 |
+| `goldexp-qc-ledger.timer` | `goldexp` | 每 2 分钟跑一次 `ledger.py sync`，把工单同步进飞书多维表格台账，再把表里的「项目（人工修正）」读回看板（见「飞书台账」一节） |
 
 nginx 在 80 和 443 上对外，反代到 `127.0.0.1:8899`；看板进程自己不对外监听。
 
@@ -23,7 +24,7 @@ nginx 在 80 和 443 上对外，反代到 `127.0.0.1:8899`；看板进程自己
 
 ## 代码装在哪
 
-`/opt/goldexp-qc/` 是**扁平**目录：`tools/qcflow/` 里的 12 个文件全部平铺进去，没有包结构。模块之间是扁平 import（`import core`、`from briefs import ...`），所以不能改成子目录。`coarse-prompt.txt` 和 `board.css` 由代码用 `Path(__file__).with_name(...)` 定位，平铺布局正好能找到。
+`/opt/goldexp-qc/` 是**扁平**目录：`tools/qcflow/` 里的 13 个文件全部平铺进去，没有包结构。模块之间是扁平 import（`import core`、`from briefs import ...`），所以不能改成子目录。`coarse-prompt.txt` 和 `board.css` 由代码用 `Path(__file__).with_name(...)` 定位，平铺布局正好能找到。
 
 还有一个文件不在本目录下但必须一起装：**`tools/sampleqc.py`**，`checks.py` 和 `flow.py` 都 `from sampleqc import ...`（`find_tasks`、`scan_suspect`、`stats`）。它也平铺进 `/opt/goldexp-qc/`。
 
@@ -82,13 +83,14 @@ setfacl -d -m u:goldexp:rx /var/lib/goldexp-qc/approvals /var/lib/goldexp-qc/bud
 
 ## systemd
 
-七个单元文件全装上。approvals 那个单元有三道 `Condition*` 闸门（见下一节），配置没齐之前 systemd 会直接跳过它，不会报错，所以装上是安全的。
+九个单元文件全装上。approvals 那个单元有三道 `Condition*` 闸门（见下一节），ledger 那个单元有一道（`private/ledger.json`），配置没齐之前 systemd 会直接跳过它们，不会报错，所以装上是安全的。
 
 ```sh
 install -m 0644 deploy/qcboard/goldexp-qc*.service deploy/qcboard/goldexp-qc*.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now goldexp-qcboard.service goldexp-qc-producer.timer \
-                       goldexp-qcboard-cert.timer goldexp-qc-approvals.timer
+                       goldexp-qcboard-cert.timer goldexp-qc-approvals.timer \
+                       goldexp-qc-ledger.timer
 ```
 
 ## nginx
@@ -141,6 +143,31 @@ install -d -m 0700 -o root -g root    /etc/goldexp-qcboard/acme
 `acme/` 单独收紧成 `0700`：里面是 ACME 账号私钥和证书私钥，nginx **master** 以 root 启动时就把证书读进内存了，worker 不需要进这个目录（worker 只需要 `/var/lib/goldexp-qcboard/acme` 那个 webroot）。
 
 `open_id` 是按飞书应用隔离的，换应用要重新取一遍，不能从别的应用抄。
+
+## 飞书台账
+
+`ledger.py` 把看板上的每张工单写成飞书多维表格里的一行，按「工单号」对齐，只改有变化的字段，从不删行。表里比看板多一列「小样名称」（送检时的原始标题，可能带客户名、包名，所以只进有权限控制的表，不上公开看板）。
+
+| 方向 | 内容 |
+|:---|:---|
+| 看板 → 表 | 项目、项目来源、当前关卡、阶段、状态、进度、等谁、送检人、出题人、题数、质检结论、结论摘要、下一步、飞书原消息、看板详情、收件时间、最后更新；每次写入顺带刷新「同步时间」 |
+| 表 → 看板 | 只有「项目（人工修正）」：填了就写进 `events/project-overrides.json`，看板按它分组并标「人工指定」；清空就恢复自动推断 |
+
+配置是 `/var/lib/goldexp-qc/private/ledger.json`（`goldexp 0600`，**不含密钥**），文件不存在时单元被 `ConditionPathExists` 跳过：
+
+```json
+{"base": "<base_token>", "table": "<table_id>", "cli": ["/home/goldexp/.local/bin/lark-bot"], "extra": []}
+```
+
+`cli` 是调飞书开放平台的命令行，按 `<cli> api <METHOD> <path> --params <json> --data <json> <extra...>` 调用。部署主机上用的是黄金体验机器人自己的 `lark-bot`（独立配置目录、只允许机器人身份），所以表由机器人建、所有权转给负责人，机器人保留编辑权限。换成 feishu-cli 时写 `"cli": ["/usr/local/bin/feishu-cli"], "extra": ["--as", "bot"]`，前提是那个应用的机器人身份开了多维表格权限、并且是这张表的协作者。
+
+lark-cli 运行时会写自己的令牌缓存和 DPoP 密钥，所以单元在 `ProtectHome=read-only` 之外单独放行了 `/home/goldexp/.lark-cli-gold-experience-bot` 和 `/home/goldexp/.local/share/lark-cli`。换 cli 要同步改这一行。
+
+手工跑一轮（先 `--dry-run` 只读表、算差异）：
+
+```sh
+sudo -u goldexp env PYTHONPATH=/opt/goldexp-qc python3 -P /opt/goldexp-qc/ledger.py sync --dry-run
+```
 
 ## 已知的未完成项
 

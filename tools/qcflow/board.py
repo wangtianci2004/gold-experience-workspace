@@ -1,5 +1,6 @@
 import collections
 import datetime as dt
+import hashlib
 import html
 import json
 import os
@@ -7,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from briefs import BENCH_NAMES, describe
+from briefs import BENCH_NAMES, PURPOSES, TOPICS, describe
 from core import (BRANCHES, CHECKS, FINAL, REASONS, ROOT, STAGES, STATES,
                   TICKET, Store, current, matches, project, read_json, validated_time)
 
@@ -127,6 +128,29 @@ GATE_GUIDE = {
 }
 GUIDE_HINT = ('<p class="guide-hint">悬停或点按关卡查看说明和标准。'
               '<span>新增检查目前只作记录和提示，不自动拦截。</span></p>')
+# 多维表格同步任务把「项目（人工修正）」一列写到这里；看板只读。
+PROJECT_OVERRIDES = "project-overrides.json"
+UNSORTED = "未归类"
+# 只有这些主题算得上「项目」；文档、表格、数据是材料形态，不拿来分组。
+PROJECT_TOPICS = ("drug", "biology", "wetlab", "materials", "cfd", "cad", "hle", "gdpval", "agentbench", "osworld",
+                  "terminal_science", "terminal", "software", "modeling", "cot")
+HOLDERS = {"bot": "黄金体验在做", "resume": "黄金体验待续办", "human": "等人处理", "done": "已结束"}
+FOCUS_VIEWS = {
+    "active": ("在途小样", lambda row: row["holder"] != "done"),
+    "bot": ("黄金体验这边", lambda row: row["holder"] in ("bot", "resume")),
+    "human": ("等人处理", lambda row: row["holder"] == "human"),
+    "done": ("已结束", lambda row: row["holder"] == "done"),
+}
+STEP_TEXT = {"done": "已通过", "warn": "有结论，需处理", "past": "做过，没写结论", "skip": "没做",
+             "ahead": "还没到"}
+GUESSED = ("按名称推断", "按主题推断", "待归类")
+STEP_LEGEND = ('<p class="step-legend"><strong>十格关卡</strong>'
+               + "".join(f'<span><i class="swatch {kind}"></i>{label}</span>' for kind, label in (
+                   ("now needs_fix", "当前关卡·停住"), ("now running", "当前关卡·在做"), ("done", "已通过"),
+                   ("past", "做过，没写结论"), ("warn", "有结论，需处理"), ("skip", "跳过没做"), ("ahead", "还没到")))
+               + '</p>')
+GUESS_NOTE = ('<p class="view-hint">标「推断」的项目是按小样名称或主题猜的；猜错了，在飞书多维表格'
+              '「项目（人工修正）」一列填对的项目名，几分钟内这里跟着变。</p>')
 
 
 def esc(value):
@@ -168,7 +192,57 @@ def status_badge(state):
     return f'<span class="badge {esc(state.lower())}">{esc(STATES[state])}</span>'
 
 
-def view(path):
+def project_overrides():
+    """人在多维表格里改过的项目名：{工单号: 项目名}。文件不在或坏了就当没有。"""
+    try:
+        data = read_json(STORE.events / PROJECT_OVERRIDES, 65536)
+    except (OSError, ValueError):
+        return {}
+    projects = data.get("projects") if isinstance(data, dict) else None
+    if not isinstance(projects, dict):
+        return {}
+    result = {}
+    for key, value in projects.items():
+        if matches(TICKET, key) and isinstance(value, str):
+            label = " ".join(value.split())[:32]
+            if label and label.isprintable():
+                result[key] = label
+    return result
+
+
+def project_line(ticket, overrides):
+    """这张单算哪个项目，以及这个判断从哪来。认不出就归「未归类」，不硬猜。"""
+    if label := overrides.get(ticket["id"]):
+        return label, "人工指定"
+    if ticket["bench"] in BENCH_NAMES:
+        return BENCH_NAMES[ticket["bench"]], "已声明" if ticket.get("bench_declared") else "按名称推断"
+    topic = ticket["brief"].get("topic")
+    if topic in PROJECT_TOPICS:
+        return TOPICS[topic][0], "按主题推断"
+    return UNSORTED, "待归类"
+
+
+def holder(ticket, state):
+    """这一单现在攥在谁手里：黄金体验在做、等黄金体验续办、等某个人，或者已经结束。"""
+    if state["state"] in FINAL:
+        return "done", None
+    if state["runtime"] in ("running", "queued"):
+        return "bot", None
+    actor = state["next_actor"]
+    submitter, author = ticket.get("submitter"), ticket.get("public_author")
+    if actor in ("负责人", "终审人"):
+        return "human", OWNER
+    if actor == "出题方":
+        return "human", author or submitter
+    if actor == "交办人":
+        return "human", submitter
+    # 原工单已经结束、执行会话不会自己再动：卡在这里只能靠送检人或负责人来推。
+    if state["runtime"] in ("closed", "stopped"):
+        return "human", submitter or OWNER
+    return "resume", None
+
+
+def view(path, overrides=None):
     ticket = project(read_json(path))
     if ticket["id"] != path.stem:
         raise ValueError("工单标识不一致")
@@ -185,7 +259,10 @@ def view(path):
     state.pop("prepared")
     state.pop("verdict_seq")
     state.pop("verdict_at")
-    return {**ticket, **state, "title": title, "summary": summary, "events": [
+    line, source = project_line(ticket, project_overrides() if overrides is None else overrides)
+    kind, person = holder(ticket, state)
+    return {**ticket, **state, "title": title, "summary": summary,
+            "project": line, "project_source": source, "holder": kind, "waiting_on": person, "events": [
         {key: value for key, value in event.items() if key not in ("release", "freeze")}
         for event in ticket["events"]
     ], "event_gap": any(event["seq"] != index for index, event in enumerate(ticket["events"], 1))}
@@ -193,10 +270,11 @@ def view(path):
 
 def listing():
     rows, invalid = [], 0
+    overrides = project_overrides()
     for path in STORE.events.glob("GE-*.json"):
         if matches(TICKET, path.stem):
             try:
-                row = view(path)
+                row = view(path, overrides)
                 if row is not None:
                     rows.append(row)
             except (OSError, ValueError, TypeError, KeyError):
@@ -213,13 +291,14 @@ def heartbeat():
         return {"connected": False, "at": None}
 
 
-def page(title, body, *, section="flow"):
+def page(title, body, *, section="projects"):
     live = heartbeat()
     signal = '进度源在线' if live["connected"] else '进度源暂未更新'
     css = "signal" if live["connected"] else "signal delayed"
     links = "".join(
         f'<a href="{url}"{" aria-current=page" if section == key else ""}>{label}</a>'
-        for key, url, label in (("flow", "/", "流程树"), ("metrics", "/metrics", "运行概况"))
+        for key, url, label in (("projects", "/", "项目视图"), ("people", "/people", "人员视图"),
+                                ("all", "/all", "总览"), ("metrics", "/metrics", "运行概况"))
     )
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -435,7 +514,7 @@ def overview(rows, state_filter, invalid):
     totals = [("all", "全部工单", len(rows)), ("WAIT_HUMAN", "待复核", counts["WAIT_HUMAN"]),
               ("QC_PASSED", "已质检完成", counts["QC_PASSED"]), ("RELEASABLE", "可外发", counts["RELEASABLE"])]
     stats = "".join(
-        f'<a href="/?state={key}"'
+        f'<a href="/all?state={key}"'
         f'{" class=\"is-zero\"" if count == 0 else ""}'
         f'{" aria-current=true" if key == state_filter else ""}>'
         f'<span>{label}</span><strong>{count}</strong></a>'
@@ -452,18 +531,235 @@ def overview(rows, state_filter, invalid):
     empty = ""
     if not selected:
         if rows:
-            empty = '<p class="empty"><strong>当前筛选下没有工单</strong><a href="/">查看全部工单</a></p>'
+            empty = '<p class="empty"><strong>当前筛选下没有工单</strong><a href="/all">查看全部工单</a></p>'
         elif not invalid:
             empty = ('<p class="empty"><strong>等待首张新工单</strong>'
                      '收到工单后，流程树会在对应关卡显示任务摘要、处理原因和下一步。</p>')
     warning = f'<p class="warning">{invalid} 条记录暂无法读取。</p>' if invalid else ""
-    return page("小样质检流程", f"""
+    return page("总览", f"""
 <nav class="stats" aria-label="工单统计与快速筛选">{stats}</nav>
+{project_matrix(rows)}
 <section class="panel" aria-labelledby="workflow-title"><div class="panel-head">
 <h2 id="workflow-title">流程树 <small>{len(selected)} 单</small></h2>
-<form method="get"><label for="state">工单状态</label>
+<form method="get" action="/all"><label for="state">工单状态</label>
 <select id="state" name="state">{options}</select><button>筛选</button></form></div>
-{GUIDE_HINT}{warning}{empty}{flow_tree(grouped)}</section>""")
+{GUIDE_HINT}{warning}{empty}{flow_tree(grouped)}</section>""", section="all")
+
+
+def anchor(prefix, label):
+    return f"{prefix}-{hashlib.sha256(label.encode('utf-8')).hexdigest()[:10]}"
+
+
+def gate_track(row):
+    """一行十格的关卡进度：哪些做过、现在停在哪一格、后面还有几格。"""
+    order = list(STAGES)
+    position = order.index(row["stage"])
+    version_start = max((event["seq"] for event in row["events"] if event.get("new_version")), default=0)
+    seen = collections.defaultdict(list)
+    for event in row["events"]:
+        stage = event.get("stage")
+        if stage in STAGES and (stage == "G0" or event["seq"] >= version_start):
+            seen[stage].append(event)
+    steps = []
+    for index, stage in enumerate(order):
+        results = [event["result"] for event in seen[stage] if event["type"] == "gate.finished" and "result" in event]
+        if index == position:
+            kind, text = f"now {row['state'].lower()}", ("停在这里" if row["state"] in HALTED else "现在在这里")
+            text += f"：{STATES[row['state']]}"
+        elif index < position:
+            kind = ("done" if results and results[-1] in ("pass", "na") else "warn" if results
+                    else "past" if seen[stage] else "skip")
+            text = STEP_TEXT[kind]
+        else:
+            kind, text = "ahead", STEP_TEXT["ahead"]
+        code = stage[1:] if stage == "G3.5" else stage
+        steps.append(f'<li class="step {kind}" title="{esc(stage)} {esc(STAGES[stage])} · {esc(text)}">'
+                     f'<span>{esc(code)}</span></li>')
+    verb = "停在" if row["state"] in HALTED else "已到" if row["state"] in OUTCOMES else "走到"
+    now = f'{verb} <strong>{esc(row["stage"])} · {esc(STAGES[row["stage"]])}</strong>'
+    return (f'<ol class="steps" aria-label="质检十个关卡的进度">{"".join(steps)}</ol>'
+            f'<p class="track-now">{now}</p>')
+
+
+def holder_tag(row):
+    kind = row["holder"]
+    label = f'等 {row["waiting_on"]}' if kind == "human" and row["waiting_on"] else HOLDERS[kind]
+    return f'<span class="holder {kind}">{esc(label)}</span>'
+
+
+def sample_row(row, *, show_project=False):
+    brief = row["brief"]
+    purpose = PURPOSES.get(brief.get("purpose"), ("小样质检", ""))[0]
+    count = row["task_count"]
+    kind = [purpose, f"{count} 题" if count is not None else "题数待确认"]
+    if brief.get("round"):
+        kind.append(f'第 {brief["round"]} 轮')
+    people = []
+    if row.get("public_author"):
+        people.append(f'出题 {row["public_author"]}')
+    people.append(f'送检 {row["submitter"]}' if row.get("submitter") else "送检人待确认")
+    people.append(f'收件 {timestamp(row["created_at"])}')
+    chip = f'<span class="project-chip">{esc(row["project"])}</span>' if show_project else ""
+    advice = row.get("advice") or {}
+    _, note, _, _ = card_details(row)
+    verdict = advice.get("verdict") or note or row["summary"]
+    label = advice_heading_label(row) if advice.get("verdict") else "当前情况"
+    step = next_step(row) if row["holder"] != "done" else ""
+    step_line = f'<p class="sample-step">下一步 · {esc(step)}</p>' if step else ""
+    feishu = feishu_link_html(row, "飞书原消息 ↗")
+    updated = row["updated_at"]
+    stamp = f'<time datetime="{esc(updated)}">更新 {esc(timestamp(updated))}</time>' if updated else ""
+    return f"""<li class="sample-row {esc(row['state'].lower())}">
+<div class="sample-id"><p class="sample-title">{chip}<a href="/t/{esc(row['id'])}">{esc(row['id'])}</a>
+<span>{esc(' · '.join(kind))}</span></p><p class="sample-people">{esc(' · '.join(people))}</p></div>
+<div class="sample-track">{gate_track(row)}</div>
+<div class="sample-outcome"><p class="sample-state">{holder_tag(row)}{status_badge(row['state'])}</p>
+<p class="sample-verdict"><span>{esc(label)}</span>{esc(verdict)}</p>{step_line}
+<p class="sample-foot">{feishu}{stamp}</p></div></li>"""
+
+
+def sample_list(rows, **options):
+    return f'<ol class="sample-list">{"".join(sample_row(row, **options) for row in rows)}</ol>'
+
+
+def focus_stats(rows, focus):
+    tiles = []
+    for key, (label, keep) in FOCUS_VIEWS.items():
+        count = sum(1 for row in rows if keep(row))
+        tiles.append(f'<a href="/?focus={key}"{" class=\"is-zero\"" if count == 0 else ""}'
+                     f'{" aria-current=true" if key == focus else ""}><span>{label}</span><strong>{count}</strong></a>')
+    return f'<nav class="stats focus-stats" aria-label="按进度筛选">{"".join(tiles)}</nav>'
+
+
+def group_rows(rows, key):
+    groups = collections.defaultdict(list)
+    for row in rows:
+        groups[key(row)].append(row)
+    return groups
+
+
+def gate_chips(rows):
+    counts = collections.Counter(row["stage"] for row in rows)
+    chips = "".join(f'<li><span>{esc(stage)}</span>{esc(STAGES[stage])}<strong>{counts[stage]}</strong></li>'
+                    for stage in STAGES if counts[stage])
+    return f'<ul class="gate-chips" aria-label="在途小样停在哪些关卡">{chips}</ul>' if chips else ""
+
+
+def finished_block(rows, **options):
+    if not rows:
+        return ""
+    return (f'<details class="finished"><summary>已结束 {len(rows)} 单</summary>'
+            f'{sample_list(rows, **options)}</details>')
+
+
+def empty_note(rows, invalid, focus_label):
+    if rows:
+        return f'<p class="empty"><strong>「{esc(focus_label)}」下没有小样</strong><a href="/">查看全部在途小样</a></p>'
+    if invalid:
+        return f'<p class="warning">{invalid} 条记录暂无法读取。</p>'
+    return '<p class="empty"><strong>等待首张新工单</strong>收到工单后，这里按项目列出每份小样走到了哪一关。</p>'
+
+
+def projects_view(rows, focus, invalid):
+    label, keep = FOCUS_VIEWS[focus]
+    selected = [row for row in rows if keep(row)]
+    # 默认视图里，已结束的单收进每个项目底部的折叠区，在途的排在上面。
+    finished = [row for row in rows if row["holder"] == "done"] if focus == "active" else []
+    groups = group_rows(selected + finished, lambda row: row["project"])
+    # 先按最近更新排，再按在途单数稳定重排：在途多的项目在上，同样多时最近动过的在上，未归类垫底。
+    ordered = sorted(groups.items(), key=lambda item: max(row["updated_at"] or "" for row in item[1]), reverse=True)
+    ordered.sort(key=lambda item: (item[0] == UNSORTED, -sum(row["holder"] != "done" for row in item[1])))
+    index, panels = [], []
+    for name, members in ordered:
+        live = [row for row in members if row["holder"] != "done" or focus == "done"]
+        done = [row for row in members if row["holder"] == "done" and focus != "done"]
+        holders = collections.Counter(row["holder"] for row in members)
+        target = anchor("p", name)
+        index.append(f'<li><a href="#{target}">{esc(name)}<strong>{len(live)}</strong></a></li>')
+        senders = sorted({row["submitter"] for row in members if row.get("submitter")})
+        counts = "".join(f'<span class="holder {key}">{HOLDERS[key]} {holders[key]}</span>'
+                         for key in HOLDERS if holders[key])
+        guessed = name != UNSORTED and any(row["project_source"] in GUESSED for row in members)
+        tag = '<span class="guess-tag">推断</span>' if guessed else ""
+        people = f'<p class="project-people">送检：{esc("、".join(senders))}</p>' if senders else ""
+        heading = "在途" if focus != "done" else "已结束"
+        panels.append(f"""<section class="panel project-panel" id="{target}">
+<div class="project-head"><div><h2>{esc(name)}{tag} <small>{heading} {len(live)} 单</small></h2>{people}</div>
+<p class="project-counts">{counts}</p></div>
+{gate_chips(live) if focus != "done" else ""}
+{sample_list(live) if live else ""}{finished_block(done)}</section>""")
+    nav = (f'<nav class="jump-index" aria-label="跳到项目"><h3>项目</h3><ol>{"".join(index)}</ol></nav>'
+           if index else "")
+    body = "".join(panels) if panels else empty_note(rows, invalid, label)
+    warning = f'<p class="warning">{invalid} 条记录暂无法读取。</p>' if invalid and panels else ""
+    hints = f"{STEP_LEGEND}{GUESS_NOTE}" if panels else ""
+    return page("项目视图", f"""{focus_stats(rows, focus)}{warning}{nav}{hints}{body}""", section="projects")
+
+
+def people_view(rows, invalid):
+    persons = collections.defaultdict(lambda: {"waiting": [], "mine": [], "done": []})
+    for row in rows:
+        if row["holder"] == "done":
+            persons[row.get("submitter") or "送检人待确认"]["done"].append(row)
+            continue
+        if row["holder"] == "human" and row["waiting_on"]:
+            persons[row["waiting_on"]]["waiting"].append(row)
+        submitter = row.get("submitter") or ("送检人待确认" if row["waiting_on"] is None else None)
+        if submitter and submitter != row["waiting_on"]:
+            persons[submitter]["mine"].append(row)
+    ordered = sorted(persons.items(), key=lambda item: (
+        item[0] == "送检人待确认", -len(item[1]["waiting"]), -len(item[1]["mine"]), item[0]))
+    index, panels = [], []
+    for name, groups in ordered:
+        target = anchor("u", name)
+        waiting, mine, done = groups["waiting"], groups["mine"], groups["done"]
+        index.append(f'<li><a href="#{target}">{esc(name)}<strong>{len(waiting) + len(mine)}</strong></a></li>')
+        projects = sorted({row["project"] for row in waiting + mine + done})
+        sections = []
+        if waiting:
+            sections.append(f'<h3 class="people-sub human">等 {esc(name)} 处理 · {len(waiting)} 单</h3>'
+                            f'{sample_list(waiting, show_project=True)}')
+        if mine:
+            title = "其他在途" if waiting else "在途"
+            sections.append(f'<h3 class="people-sub">{title} · {len(mine)} 单（{esc(name)} 送检，现在不在 TA 手上）</h3>'
+                            f'{sample_list(mine, show_project=True)}')
+        counts = "".join(filter(None, (
+            f'<span class="holder human">等 TA 处理 {len(waiting)}</span>' if waiting else "",
+            f'<span class="holder bot">其他在途 {len(mine)}</span>' if mine else "",
+            f'<span class="holder done">已结束 {len(done)}</span>' if done else "",
+        )))
+        panels.append(f"""<section class="panel project-panel" id="{target}">
+<div class="project-head"><div><h2>{esc(name)}</h2>
+<p class="project-people">涉及项目：{esc("、".join(projects))}</p></div><p class="project-counts">{counts}</p></div>
+{"".join(sections)}{finished_block(done, show_project=True)}</section>""")
+    nav = (f'<nav class="jump-index" aria-label="跳到人"><h3>人员</h3><ol>{"".join(index)}</ol></nav>'
+           if index else "")
+    hint = ('<p class="view-hint">按人看：先列等这个人处理的小样（要 TA 改、转交或拍板），再列 TA 送检、'
+            '现在在黄金体验或别人手上的。</p>')
+    body = "".join(panels) if panels else empty_note(rows, invalid, "人员")
+    return page("人员视图", f"{hint}{nav}{STEP_LEGEND if panels else ''}{body}", section="people")
+
+
+def project_matrix(rows):
+    live = [row for row in rows if row["holder"] != "done"]
+    if not rows:
+        return ""
+    groups = group_rows(rows, lambda row: row["project"])
+    head = "".join(f'<th scope="col" title="{esc(STAGES[stage])}">{esc(stage)}</th>' for stage in STAGES)
+    lines = []
+    for name, members in sorted(groups.items(), key=lambda item: (
+            item[0] == UNSORTED, -sum(row["holder"] != "done" for row in item[1]), item[0])):
+        counts = collections.Counter(row["stage"] for row in members if row["holder"] != "done")
+        cells = "".join(f'<td class="{"hit" if counts[stage] else "nil"}">{counts[stage] or "·"}</td>'
+                        for stage in STAGES)
+        done = sum(row["holder"] == "done" for row in members)
+        lines.append(f'<tr><th scope="row"><a href="/#{anchor("p", name)}">{esc(name)}</a></th>{cells}'
+                     f'<td class="sum">{sum(counts.values())}</td><td class="sum done">{done}</td></tr>')
+    return f"""<section class="panel" aria-labelledby="matrix-title"><div class="panel-head">
+<h2 id="matrix-title">项目 × 关卡 <small>在途 {len(live)} 单</small></h2></div>
+<div class="matrix-wrap"><table class="matrix"><thead><tr><th scope="col">项目</th>{head}
+<th scope="col">在途</th><th scope="col">已结束</th></tr></thead><tbody>{"".join(lines)}</tbody></table></div>
+</section>"""
 
 
 def trees(row):
@@ -587,6 +883,8 @@ def detail(row):
     if row["bench"] in BENCH_NAMES:
         guessed = "" if row.get("bench_declared") else "（按名称推断，未声明）"
         bench = f'<span>基准 {esc(BENCH_NAMES[row["bench"]])}{guessed}</span>'
+    source = "" if row["project_source"] in ("已声明", "人工指定") else f'（{row["project_source"]}）'
+    line = f'<a class="fact-project" href="/#{anchor("p", row["project"])}">项目 {esc(row["project"])}{esc(source)}</a>'
     people = "".join(filter(None, (
         f'<span>出题人 {esc(row["public_author"])}</span>' if row.get("public_author") else "",
         f'<span>送检 {esc(row["submitter"])}</span>' if row.get("submitter") else "",
@@ -608,11 +906,11 @@ def detail(row):
                          f'{advice_html(row, max_items=10, show_more=False, block_class="detail-advice-body")}'
                          f'</section>')
     return page(row["title"], f"""
-<a class="back" href="/">← 返回流程树</a>
+<a class="back" href="/#{anchor("p", row["project"])}">← 返回项目视图</a>
 <section class="panel detail detail-hero">
 <p class="detail-summary">{esc(row["summary"])}</p>
 <p class="detail-standing {esc(row["state"].lower())}">{esc(standing)}</p>
-<div class="facts">{status_badge(row["state"])}<span>{esc(row["id"])}</span>{bench}{people}
+<div class="facts">{status_badge(row["state"])}<span>{esc(row["id"])}</span>{line}{bench}{people}
 <span>执行 {runtime}</span><span>更新 {esc(timestamp(row["updated_at"]))}</span>{freeze}{grade}{sample}{feishu_fact}</div>
 </section>
 {detail_advice}{invalid}<section class="panel detail"><h2>质检进度</h2>{GUIDE_HINT}{trees(row)}</section>""")
@@ -660,11 +958,18 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, "User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8")
         elif route.path == "/healthz":
             self.json_response(heartbeat())
-        elif route.path in ("/", "/metrics", "/api/tickets"):
+        elif route.path in ("/", "/all", "/people", "/metrics", "/api/tickets"):
             rows, invalid = listing()
-            if route.path == "/":
-                state = parse_qs(route.query).get("state", ["all"])[0]
+            query = parse_qs(route.query)
+            # 旧链接 /?state=… 指的是原来的流程树，现在它在 /all。
+            if route.path == "/all" or route.path == "/" and "state" in query:
+                state = query.get("state", ["all"])[0]
                 self.respond(200, overview(rows, state if state in {"active", "all", *STATES} else "all", invalid))
+            elif route.path == "/":
+                focus = query.get("focus", ["active"])[0]
+                self.respond(200, projects_view(rows, focus if focus in FOCUS_VIEWS else "active", invalid))
+            elif route.path == "/people":
+                self.respond(200, people_view(rows, invalid))
             elif route.path == "/metrics":
                 self.respond(200, metrics(rows, invalid))
             else:
@@ -676,16 +981,16 @@ class Handler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 row = None
             except (OSError, ValueError, TypeError, KeyError):
-                self.respond(500, page("这条进度记录暂不可读", '<a href="/">返回流程树</a>'))
+                self.respond(500, page("这条进度记录暂不可读", '<a href="/">返回项目视图</a>'))
                 return
             if row is None:
-                self.respond(404, page("工单未找到", '<a href="/">返回流程树</a>'))
+                self.respond(404, page("工单未找到", '<a href="/">返回项目视图</a>'))
             elif route.path.startswith("/api/"):
                 self.json_response(row)
             else:
                 self.respond(200, detail(row))
         else:
-            self.respond(404, page("页面未找到", '<a href="/">返回流程树</a>'))
+            self.respond(404, page("页面未找到", '<a href="/">返回项目视图</a>'))
 
 
 if __name__ == "__main__":

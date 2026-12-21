@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the GoldExp QC Feishu ledger
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=120s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
