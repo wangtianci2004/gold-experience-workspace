@@ -26,6 +26,7 @@
 - {{REPO_DIR}}/knowledge/benchmarks/registry.md：原基准在哪、对比什么
 - {{REPO_DIR}}/knowledge/reference/realism-standard.md：真实性打分表
 - 对标 OSWorld / TB 时：{{REPO_DIR}}/knowledge/reference/osworld-vs-tb-qc-by-su.md
+- 对标 EFE 电力系统时：{{REPO_DIR}}/knowledge/reference/efe-power-system-qc.md（余科翰 2026-12-29 给的《DomainLead以及engineering Team讲解》：Harbor 格式、25–40 条加权 rubric、两段 rollout、trials 归档）
 
 ## 收件
 
